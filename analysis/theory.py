@@ -76,16 +76,27 @@ def ideal_quantization_snr_db(B) -> np.ndarray:
 
 def rounding_mean(S: int, mode: str) -> float:
     """Mean error (in LSBs) of a rounding that drops S uniformly random bits."""
+    if S == 0:
+        return 0.0
     if mode == "round":
         return 2.0 ** -(S + 1)
+    if mode == "round_even":
+        return 0.0
     if mode == "truncate":
         return -(0.5 - 2.0 ** -(S + 1))
     raise ValueError(f"unknown mode {mode!r}")
 
 
-def rounding_var(S: int) -> float:
+def rounding_var(S: int, mode: str = "round") -> float:
     """Variance (in LSB^2) of a rounding that drops S uniformly random bits."""
-    return (1.0 - 4.0 ** -S) / 12.0
+    if S == 0:
+        return 0.0
+    if mode == "round_even":
+        # Convergent rounding moves tie bias into zero-mean variance: E[e^2] = Var_round + mu_round^2
+        return (1.0 + 2.0 * 4.0 ** -S) / 12.0
+    if mode in ("round", "truncate"):
+        return (1.0 - 4.0 ** -S) / 12.0
+    raise ValueError(f"unknown mode {mode!r}")
 
 
 def trivial_fraction(s: int) -> float:
@@ -93,24 +104,31 @@ def trivial_fraction(s: int) -> float:
     return min(1.0, 2.0 ** (2 - s))
 
 
-def random_noise_energy(N: int, Bw: int) -> float:
+def random_noise_energy(N: int, Bw: int, mode: str = "round") -> float:
     """E_rand / D^2: zero-mean rounding noise summed over all N output bins."""
     nu = N.bit_length() - 1
     total = 0.0
     for s in range(1, nu + 1):
         tau = trivial_fraction(s)
-        var_s = tau * rounding_var(1) + (1 - tau) * rounding_var(Bw)
+        var_s = tau * rounding_var(1, mode) + (1 - tau) * rounding_var(Bw, mode)
         total += 2 * var_s * 2.0 ** -(nu - s)
     return N * total
 
 
 @lru_cache(maxsize=None)
-def bias_energy(N: int, mode: str, Bw: int) -> float:
-    """E_bias / D^2: energy of the expected (mean) output error, by superposition."""
+def bias_vector(N: int, mode: str, Bw: int, shifts: tuple[int, ...] | None = None) -> np.ndarray:
+    """Expected output error vector (in LSB units) by superposition through exact later stages."""
     nu = N.bit_length() - 1
+    if shifts is None:
+        shifts = (1,) * nu
     out = np.zeros(N, dtype=complex)
-    mu_triv, mu_nt = rounding_mean(1, mode), rounding_mean(Bw, mode)
+    if mode == "round_even":
+        return out
     for s in range(1, nu + 1):
+        d_s = shifts[s - 1]
+        S_triv = 1 if d_s else 0
+        S_nt = Bw if d_s else Bw - 1
+        mu_triv, mu_nt = rounding_mean(S_triv, mode), rounding_mean(S_nt, mode)
         m, h = 1 << s, 1 << (s - 1)
         trivial = np.zeros(h, dtype=bool)
         trivial[0] = True
@@ -119,8 +137,15 @@ def bias_energy(N: int, mode: str, Bw: int) -> float:
         mu_j = np.where(trivial, mu_triv, mu_nt) * (1 + 1j)  # same mean on real and imag
         a = np.tile(np.concatenate([mu_j, mu_j]), N // m)  # top and bottom outputs of every block
         for later in range(s + 1, nu + 1):
-            a = dit_stage(a, later) / 2
+            a = dit_stage(a, later) / (2 if shifts[later - 1] else 1)
         out += a
+    return out
+
+
+@lru_cache(maxsize=None)
+def bias_energy(N: int, mode: str, Bw: int) -> float:
+    """E_bias / D^2: energy of the expected (mean) output error, by superposition."""
+    out = bias_vector(N, mode, Bw)
     return float(np.sum(np.abs(out) ** 2))
 
 
@@ -153,7 +178,7 @@ def twiddle_noise_energy(N: int, Bw: int, signal_power: float) -> float:
 def _snr_scalar(B: int, N: int, signal_power: float, mode: str, twiddle_bits) -> float:
     Bw = int(twiddle_bits or B)
     D2 = (2.0 ** -(B - 1)) ** 2
-    err = D2 * (random_noise_energy(N, Bw) + bias_energy(N, mode, Bw))
+    err = D2 * (random_noise_energy(N, Bw, mode) + bias_energy(N, mode, Bw))
     err += twiddle_noise_energy(N, Bw, signal_power)
     return 10 * np.log10(signal_power / err)
 
@@ -191,6 +216,95 @@ def active_fraction(support, s: int) -> float:
     return float(support.reshape(m, len(support) // m).any(axis=0).mean())
 
 
+def bfp_random_noise_energy(N: int, Bw: int, shifts: tuple[int, ...], mode: str = "round") -> float:
+    """E_rand / D^2 for a 1-D BFP FFT with shift schedule `shifts` (in Q1 output units)."""
+    nu = N.bit_length() - 1
+    if len(shifts) != nu:
+        raise ValueError(f"shifts must have length log2(N)={nu}, got {len(shifts)}")
+    total = 0.0
+    for s in range(1, nu + 1):
+        d_s = shifts[s - 1]
+        tau = trivial_fraction(s)
+        S_triv = 1 if d_s else 0
+        S_nt = Bw if d_s else Bw - 1
+        var_s = tau * rounding_var(S_triv, mode) + (1 - tau) * rounding_var(S_nt, mode)
+        rem_shifts = sum(shifts[s:])
+        gain = 2.0 ** ((nu - s) - 2 * rem_shifts)
+        total += 2 * var_s * gain
+    return N * total
+
+
+def bfp_output_snr_db(B: int, N: int, signal_power: float, shifts: tuple[int, ...],
+                      mode: str = "round", twiddle_bits: int | None = None) -> float:
+    """Predicted output SNR (dB) of fixed_fft_bfp given its per-stage shift schedule.
+
+    Reduces identically to fft_output_snr_db when shifts = (1, 1, ..., 1).
+    """
+    shifts = tuple(int(s) for s in shifts)
+    Bw = int(twiddle_bits or B)
+    nu = N.bit_length() - 1
+    K = sum(shifts)
+    D2 = (2.0 ** -(B - 1)) ** 2
+    sig_q1 = signal_power * (2.0 ** (2 * nu - 2 * K))
+    e_rand = bfp_random_noise_energy(N, Bw, shifts, mode)
+    e_bias = float(np.sum(np.abs(bias_vector(N, mode, Bw, shifts)) ** 2))
+    e_tw = 0.5 * _twiddle_error_sum(N, Bw) * sig_q1
+    return float(10 * np.log10(sig_q1 / (D2 * (e_rand + e_bias) + e_tw)))
+
+
+def fft2_bfp_output_snr_db(B: int, N: int, signal_power: float,
+                           row_shifts: tuple[int, ...] | None = None,
+                           col_shifts: tuple[int, ...] | None = None,
+                           mode: str = "round", twiddle_bits: int | None = None) -> float:
+    """Predicted output SNR (dB) of an N x N 2-D fixed-point FFT (fixed scaling or BFP).
+
+    When row_shifts and col_shifts are omitted, defaults to fixed per-stage
+    scaling (all 1s), where SNR ~= 6.02(B-1) + 10*log10(3*P) - 20*log10(N) dB
+    (double the 1-D penalty in N: 1 full bit lost per doubling of N).
+    """
+    nu = N.bit_length() - 1
+    row_shifts = tuple(int(s) for s in (row_shifts if row_shifts is not None else (1,) * nu))
+    col_shifts = tuple(int(s) for s in (col_shifts if col_shifts is not None else (1,) * nu))
+    Bw = int(twiddle_bits or B)
+    Kr, Kc = sum(row_shifts), sum(col_shifts)
+    D2 = (2.0 ** -(B - 1)) ** 2
+
+    # Output signal energy in Q1 units: N^4 * P * 2^(-2*(Kr + Kc))
+    sig_q1 = signal_power * (2.0 ** (4 * nu - 2 * (Kr + Kc)))
+
+    # Zero-mean random noise energy in D^2 units:
+    # Row pass adds N * E_r; column pass scales it by 2^(nu - 2*Kc) = N * 2^(-2*Kc).
+    # Column pass adds N * E_c directly.
+    e_row = bfp_random_noise_energy(N, Bw, row_shifts, mode)
+    e_col = bfp_random_noise_energy(N, Bw, col_shifts, mode)
+    e_rand = (N * N * (2.0 ** (-2 * Kc))) * e_row + N * e_col
+
+    # Exact 2-D bias energy by superposition:
+    if mode == "round_even":
+        e_bias = 0.0
+    else:
+        mu_r = bias_vector(N, mode, Bw, row_shifts)
+        mu_c = bias_vector(N, mode, Bw, col_shifts)
+        # Constant-across-rows row bias adds coherently into DC row k1 = 0 with gain N * 2^(-Kc)
+        b2 = np.broadcast_to(mu_c[:, None], (N, N)).copy()
+        b2[0, :] += (N * (2.0 ** -Kc)) * mu_r
+        e_bias = float(np.sum(np.abs(b2) ** 2))
+
+    # Twiddle error in both row and column passes (multiplicative -> invariant to shifts)
+    e_tw = _twiddle_error_sum(N, Bw) * sig_q1
+    return float(10 * np.log10(sig_q1 / (D2 * (e_rand + e_bias) + e_tw)))
+
+
+def fft2_output_snr_db(B, N, signal_power: float, mode: str = "round",
+                       twiddle_bits=None) -> np.ndarray:
+    """Predicted output SNR (dB) of an N x N fixed-scaling 2-D FFT."""
+    B_arr, N_arr = np.broadcast_arrays(np.asarray(B), np.asarray(N))
+    out = np.array([fft2_bfp_output_snr_db(int(b), int(n), signal_power, mode=mode,
+                                           twiddle_bits=twiddle_bits)
+                    for b, n in zip(B_arr.ravel(), N_arr.ravel())])
+    return out.reshape(B_arr.shape) if B_arr.shape else float(out[0])
+
+
 def filter_snr_db(B: int, N: int, signal_power: float, Hq, *,
                   multiply: bool = True, hop: int | None = None, mode: str = "round") -> float:
     """Predicted SNR of fixed-point frequency-domain filtering (fft/fixed_filter.py).
@@ -218,9 +332,9 @@ def filter_snr_db(B: int, N: int, signal_power: float, Hq, *,
     nu = N.bit_length() - 1
     D2 = (2.0 ** -(B - 1)) ** 2
     support = Hq != 0
-    s_F2 = (random_noise_energy(N, B) + bias_energy(N, mode, B)) / N
-    s_mul2 = 2 * rounding_var(B - 1) * support.mean() if multiply else 0.0
-    inv = sum(2 * (1 - trivial_fraction(s)) * active_fraction(support, s) * rounding_var(B - 1)
+    s_F2 = (random_noise_energy(N, B, mode) + bias_energy(N, mode, B)) / N
+    s_mul2 = 2 * rounding_var(B - 1, mode) * support.mean() if multiply else 0.0
+    inv = sum(2 * (1 - trivial_fraction(s)) * active_fraction(support, s) * rounding_var(B - 1, mode)
               * 2.0 ** (nu - s) for s in range(1, nu + 1))
     per_block = (N * (s_F2 * float(np.mean(np.abs(Hq) ** 2)) + s_mul2) + inv) / 2
     overlap = N / hop if hop else 1.0

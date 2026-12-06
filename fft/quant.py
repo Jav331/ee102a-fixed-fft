@@ -16,6 +16,9 @@ Rounding modes (shared by quantize and round_shift):
               when ties are common. In this FFT, ties are common in the
               trivial butterflies, where the only dropped bit is the halving
               bit. analysis/theory.py accounts for that bias.
+  "round_even" round to nearest, ties to even (convergent rounding). Eliminates
+              the +Delta/4 tie bias in trivial butterflies (E[e] = 0), shifting
+              tie energy from coherent bias into zero-mean variance.
   "truncate"  drop the low bits in two's complement, i.e. floor (toward
               -infinity). That is what hardware does when it simply discards
               LSBs. It is NOT np.trunc (toward zero).
@@ -29,7 +32,7 @@ from __future__ import annotations
 
 import numpy as np
 
-MODES = ("round", "truncate")
+MODES = ("round", "round_even", "truncate")
 
 
 def _check_mode(mode: str) -> None:
@@ -74,7 +77,12 @@ def quantize(x, B: int, mode: str = "round") -> tuple[np.ndarray, int]:
     if np.iscomplexobj(x):
         raise TypeError("quantize takes real values; quantize .real and .imag separately")
     v = x.astype(np.float64) * 2.0 ** (B - 1)
-    q = np.floor(v + 0.5) if mode == "round" else np.floor(v)
+    if mode == "round":
+        q = np.floor(v + 0.5)
+    elif mode == "round_even":
+        q = np.rint(v)
+    else:
+        q = np.floor(v)
     lo, hi = int_range(B)
     n_over = int(np.count_nonzero((q < lo) | (q > hi)))  # count in float, before the int cast
     return np.clip(q, lo, hi).astype(np.int64), n_over
@@ -103,4 +111,10 @@ def round_shift(v, shift: int, mode: str = "round") -> np.ndarray:
         return v.copy()
     if mode == "round":
         return (v + (1 << (shift - 1))) >> shift
+    if mode == "round_even":
+        q = v >> shift
+        half = 1 << (shift - 1)
+        rem = v & ((1 << shift) - 1)
+        inc = (rem > half) | ((rem == half) & ((q & 1) != 0))
+        return q + inc.astype(np.int64)
     return v >> shift  # numpy >> on signed ints is arithmetic: floor division

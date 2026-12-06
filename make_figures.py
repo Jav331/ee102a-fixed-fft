@@ -39,7 +39,8 @@ DASH = (0, (4, 3))
 DOT = (0, (1, 2))
 SINGLE, PAIR, STRIP = (6.0, 3.6), (6.5, 2.5), (6.5, 2.2)
 
-INT_COLS = {"N", "B", "Bw", "stage", "trials", "overflows", "k_strong", "k_weak", "taps", "hop", "kept_bins"}
+INT_COLS = {"N", "B", "Bw", "stage", "trials", "overflows", "k_strong", "k_weak", "taps", "hop", "kept_bins", "L"}
+STR_COLS = {"signal", "mode", "scaling", "scene", "filter"}
 
 
 def style() -> None:
@@ -68,7 +69,7 @@ def load(name: str) -> list[dict] | None:
         rows = list(csv.DictReader(f))
     for r in rows:
         for k, v in r.items():
-            if k in ("signal", "mode") or v is None:
+            if k in STR_COLS or v is None:
                 continue
             r[k] = float(v) if v != "" else float("nan")
             if k in INT_COLS:
@@ -473,6 +474,261 @@ def residuals_figure(rows) -> None:
     save(fig, "theory_residuals")
 
 
+# ---------------------------------------------------------------- extensions: BFP, altimeter, 2-D
+
+def p_bfp_vs_N(ax, rows, B: int = 16) -> None:
+    """1-D white-noise SNR vs N at fixed B: fixed scaling vs BFP, round vs round_even."""
+    labels = []
+    specs = [
+        ("bfp", "round_even", N_COLOR[256], "D", True, DASH, "BFP, round-even"),
+        ("bfp", "round", N_COLOR[4096], "o", True, "-", "BFP, round"),
+        ("fixed", "round_even", ACCENT, "D", False, DASH, "fixed, round-even"),
+        ("fixed", "round", N_COLOR[1024], "o", True, "-", "fixed, round"),
+        ("fixed", "truncate", MUTED, "s", False, DOT, "fixed, truncate"),
+    ]
+    for scaling, mode, color, marker, filled, ls, label in specs:
+        r = select(rows, key="N", signal="noise", scaling=scaling, mode=mode, B=B)
+        if not r:
+            continue
+        N, snr, th = col(r, "N"), col(r, "snr_arith_db"), col(r, "theory_db")
+        ax.plot(N, th, color=color, ls=ls, lw=1.3, zorder=2)
+        measured(ax, N, snr, color, filled=filled, marker=marker, ms=4.5)
+        slope = np.polyfit(np.log2(N), snr, 1)[0]
+        if mode == "round" or (scaling == "bfp" and mode == "round_even") or mode == "truncate":
+            tag = f"{label} ({slope:+.1f} dB/2x)".replace("-", "−") if mode == "round" else label
+            labels.append((N[-1], snr[-1], tag))
+    ax.set_xscale("log", base=2)
+    ax.xaxis.set_major_locator(FixedLocator([64, 256, 1024, 4096]))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)}"))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xlim(48, 4096 * 14)
+    ax.set_ylim(37, 84)
+    ax.set_xlabel("FFT size N")
+    ax.set_ylabel("Output SNR (dB)")
+    ax.legend(handles=[key_measured(), key_line("model")], loc="lower left", ncol=1)
+    end_labels(ax, labels, gap_pt=8.5)
+
+
+def p_bfp_weak(ax, rows, N: int = 1024) -> None:
+    """Weak tone (-60 dB below 8-tone broadband interferer) margin: fixed vs BFP."""
+    floor = -14.0
+    ax.axhline(0, color=INK2, lw=0.8, zorder=1)
+    labels, any_zero = [], False
+    for scaling, color, marker, name in (
+        ("bfp", N_COLOR[4096], "D", "BFP"),
+        ("fixed", N_COLOR[1024], "o", "fixed scaling"),
+    ):
+        r = select(rows, scene="multitone", scaling=scaling, N=N)
+        if not r:
+            continue
+        B, margin = col(r, "B"), col(r, "min_margin_db")
+        ok = np.isfinite(margin)
+        ax.plot(B[ok], margin[ok], color=color, lw=1.2, alpha=0.8, zorder=2)
+        measured(ax, B[ok], margin[ok], color, marker=marker, label=name)
+        if (~ok).any():
+            any_zero = True
+            measured(ax, B[~ok], np.full((~ok).sum(), floor), color, filled=False, marker="v")
+        if ok.any():
+            labels.append((B[ok][-1], margin[ok][-1], name))
+    ax.annotate("detection threshold", (22.7, 0), xytext=(0, 3), textcoords="offset points",
+                color=INK2, fontsize=7, va="bottom", ha="right")
+    ax.set_xlabel("Word length B (bits)")
+    ax.xaxis.set_major_locator(FixedLocator(range(8, 21, 2)))
+    ax.set_xlim(7.4, 23.4)
+    ax.set_ylim(bottom=floor - 5)
+    ax.set_ylabel("Weak-tone margin (dB, worst trial)")
+    handles = [key_measured("BFP", "D"), key_measured("fixed scaling", "o")]
+    if any_zero:
+        handles.append(Line2D([], [], marker="v", ls="none", color=MUTED, mfc=SURFACE, mew=1.3,
+                              label="weak bin rounds to 0"))
+    ax.legend(handles=handles, loc="upper left")
+    end_labels(ax, labels)
+
+
+def p_alt_pulse_err(ax, rows) -> None:
+    """Pulse altimeter RMS range error (mm): whole-sample vs parabolic, fixed vs BFP."""
+    # Reference whole-sample quantization floor: c/(2*fs*sqrt(12)) = 1.03 mm
+    ax.axhline(1.03, color=MUTED, lw=0.9, ls=DOT, zorder=1)
+    ax.annotate("whole-sample grid (1.03 mm)", (20.3, 1.03), xytext=(0, -3),
+                textcoords="offset points", ha="right", va="top", fontsize=6.8, color=MUTED)
+    for scaling, color, marker, name in (
+        ("fixed", N_COLOR[1024], "o", "fixed (parabolic)"),
+        ("bfp", N_COLOR[4096], "D", "BFP (parabolic)"),
+    ):
+        r = [x for x in select(rows, scaling=scaling) if x["detect_rate"] >= 0.5]
+        if not r:
+            continue
+        B, ep, ei = col(r, "B"), col(r, "rms_err_par_mm"), col(r, "rms_err_int_mm")
+        ax.plot(B, ep, color=color, lw=1.2, zorder=2)
+        measured(ax, B, ep, color, marker=marker, label=name)
+        if scaling == "bfp":
+            ax.plot(B, ei, color=INK2, lw=0.9, ls=DASH, zorder=2)
+            measured(ax, B, ei, INK2, filled=False, marker="s", ms=4.0, label="whole-sample")
+    ax.set_yscale("log")
+    ax.set_xlabel("Word length B (bits)")
+    ax.set_ylabel("RMS range error (mm)")
+    ax.xaxis.set_major_locator(FixedLocator(range(8, 21, 2)))
+    ax.set_xlim(7.5, 20.8)
+    ax.set_ylim(0.055, 2.6)
+    ax.legend(loc="lower left", fontsize=7.0)
+
+
+def p_alt_fmcw_margin(ax, rows) -> None:
+    """FMCW beat-FFT weak-wall detection margin (dB) vs B: fixed vs BFP."""
+    floor = -8.0
+    ax.axhline(3.0, color=INK2, lw=0.8, ls=DASH, zorder=1)
+    ax.annotate("3 dB threshold", (20.4, 3.0), xytext=(0, 3), textcoords="offset points",
+                ha="right", va="bottom", fontsize=7, color=INK2)
+    any_zero = False
+    for scaling, color, marker, name in (
+        ("bfp", N_COLOR[4096], "D", "BFP"),
+        ("fixed", N_COLOR[1024], "o", "fixed scaling"),
+    ):
+        r = select(rows, scaling=scaling)
+        B, m = col(r, "B"), col(r, "median_margin_db")
+        ok = np.isfinite(m)
+        ax.plot(B[ok], m[ok], color=color, lw=1.2, zorder=2)
+        measured(ax, B[ok], m[ok], color, marker=marker, label=name)
+        if (~ok).any():
+            any_zero = True
+            measured(ax, B[~ok], np.full((~ok).sum(), floor), color, filled=False, marker="v")
+    ax.set_xlabel("Word length B (bits)")
+    ax.set_ylabel("Beat-peak margin (dB, median)")
+    ax.xaxis.set_major_locator(FixedLocator(range(8, 21, 2)))
+    ax.set_xlim(7.5, 20.8)
+    ax.set_ylim(floor - 4, 35)
+    handles, _ = ax.get_legend_handles_labels()
+    if any_zero:
+        handles.append(Line2D([], [], marker="v", ls="none", color=MUTED, mfc=SURFACE, mew=1.3,
+                              label="wall bin rounds to 0"))
+    ax.legend(handles=handles, loc="lower right", fontsize=7.0)
+
+
+def altimeter_spectra_figure(d) -> None:
+    """Side-by-side waveforms: two-wall pulse correlation (B=12) and FMCW beat spectrum (B=10)."""
+    fig, axes = plt.subplots(1, 2, figsize=PAIR)
+
+    # (a) Pulse correlation at B = 12: two walls at 1.50 m and 2.00 m
+    ax = axes[0]
+    h = d["pulse_h_axis"]
+    sel = (h >= 0.8) & (h <= 2.4)
+    ax.plot(h[sel], d["pulse_fixed_B12"][sel], color=N_COLOR[1024], lw=0.8, alpha=0.85, label="fixed (B=12)")
+    ax.plot(h[sel], d["pulse_bfp_B12"][sel], color=N_COLOR[4096], lw=0.9, label="BFP (B=12)")
+    for w in (1.50, 2.00):
+        ax.axvline(w, color=INK2, lw=0.7, ls=DASH, zorder=1)
+    ax.set_xlim(0.8, 2.4)
+    ax.set_ylim(-0.065, 0.065)
+    ax.set_xlabel("Height h (m)")
+    ax.set_ylabel("Correlation (direct = 1)")
+    ax.set_title("(a) pulse correlation, B = 12 (walls at 1.5, 2.0 m)", fontsize=8.8)
+    ax.legend(loc="upper right")
+
+    # (b) FMCW beat spectrum at B = 10: strong clutter at 0.38 m, weak wall at 2.00 m
+    ax = axes[1]
+    hf = d["fmcw_h"]
+    sel = (hf >= 0.15) & (hf <= 2.6)
+    eps = 1e-9
+    ref = 20 * np.log10(np.maximum(d["fmcw_float"][sel], eps))
+    fix = 20 * np.log10(np.maximum(d["fmcw_fixed_B10"][sel], eps))
+    bfp = 20 * np.log10(np.maximum(d["fmcw_bfp_B10"][sel], eps))
+    fix[d["fmcw_fixed_B10"][sel] == 0] = np.nan
+    bfp[d["fmcw_bfp_B10"][sel] == 0] = np.nan
+    ax.plot(hf[sel], ref, color=MUTED, lw=0.7, label="float")
+    ax.plot(hf[sel], fix, color=N_COLOR[1024], lw=1.0, label="fixed (B=10)")
+    ax.plot(hf[sel], bfp, color=N_COLOR[4096], lw=1.0, label="BFP (B=10)")
+    ax.axvline(2.00, color=INK2, lw=0.7, ls=DASH, zorder=1)
+    ax.annotate("wall (2.0 m)", (2.00, -18), xytext=(-4, 0), textcoords="offset points",
+                ha="right", va="top", fontsize=7, color=INK2)
+    ax.set_ylim(-100, -15)
+    ax.set_xlabel("Height h (m)")
+    ax.set_ylabel("Beat spectrum (dB)")
+    ax.set_title("(b) FMCW beat spectrum, B = 10 (weak wall at 2.0 m)", fontsize=8.8)
+    ax.legend(loc="lower left")
+
+    fig.tight_layout(w_pad=2.0)
+    save(fig, "altimeter_spectra")
+
+
+def p_fft2_vs_N(ax, rows, B: int = 16) -> None:
+    """2-D N x N FFT output SNR vs N at B=16: fixed scaling (-6 dB/doubling) vs 2-D BFP."""
+    labels = []
+    for scaling, mode, color, marker, ls, name in (
+        ("bfp", "round", N_COLOR[4096], "D", "-", "2-D BFP, round"),
+        ("bfp", "truncate", N_COLOR[256], "s", DASH, "2-D BFP, truncate"),
+        ("fixed", "round", N_COLOR[1024], "o", "-", "2-D fixed, round"),
+        ("fixed", "truncate", MUTED, "s", DASH, "2-D fixed, truncate"),
+    ):
+        r = select(rows, key="N", scaling=scaling, mode=mode, B=B)
+        if not r:
+            continue
+        N, snr, th = col(r, "N"), col(r, "snr_arith_db"), col(r, "theory_db")
+        ax.plot(N, th, color=color, ls=ls, lw=1.3, zorder=2)
+        measured(ax, N, snr, color, marker=marker, ms=4.5)
+        slope = np.polyfit(np.log2(N), snr, 1)[0]
+        tag = f"{name} ({slope:+.1f} dB/2x)".replace("-", "−") if mode == "round" else name
+        labels.append((N[-1], snr[-1], tag))
+    ax.set_xscale("log", base=2)
+    ax.xaxis.set_major_locator(FixedLocator([16, 32, 64, 128, 256]))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v)}"))
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.set_xlim(13, 256 * 14)
+    ax.set_ylim(25, 81)
+    ax.set_xlabel("2-D image side N (N × N FFT)")
+    ax.set_ylabel("Output SNR (dB)")
+    ax.legend(handles=[key_measured(), key_line("2-D model")], loc="lower left", ncol=1)
+    end_labels(ax, labels, gap_pt=8.5)
+
+
+def p_deblur_snr(ax, rows) -> None:
+    """2-D motion deblurring SNR vs B: naive inverse vs Wiener, fixed vs 2-D BFP."""
+    for flt, scaling, color, marker, ls, name in (
+        ("naive", "bfp", N_COLOR[4096], "D", "-", "naive, BFP"),
+        ("naive", "fixed", N_COLOR[1024], "o", "-", "naive, fixed"),
+        ("wiener", "bfp", N_COLOR[256], "s", DASH, "Wiener, BFP"),
+        ("wiener", "fixed", ACCENT, "^", DASH, "Wiener, fixed"),
+    ):
+        r = select(rows, filter=flt, scaling=scaling)
+        if not r:
+            continue
+        B, snr = col(r, "B"), col(r, "snr_vs_sharp_db")
+        ax.plot(B, snr, color=color, ls=ls, lw=1.2, zorder=2)
+        measured(ax, B, snr, color, marker=marker, ms=4.3, label=name)
+    ax.axhline(rows[0]["float_snr_db"], color=MUTED, lw=0.8, ls=DOT, zorder=1)
+    ax.annotate("float naive ceiling (23.4 dB)", (8.0, rows[0]["float_snr_db"]), xytext=(2, 2),
+                textcoords="offset points", ha="left", va="bottom", fontsize=6.8, color=MUTED)
+    bits_axis(ax, right=24.8)
+    ax.set_ylim(-12, 27)
+    ax.set_ylabel("Deblurred SNR vs sharp (dB)")
+    ax.legend(loc="lower right", fontsize=7.0)
+
+
+def deblur_grid_figure(d) -> None:
+    """Visual 128x128 motion deblurring comparison (L=9 box blur, sinc zeros)."""
+    panels = [
+        ("sharp", "Ground truth"),
+        ("blurred", "Blurred (L = 9)"),
+        ("naive_fixed_B12", "Naive, fixed B=12"),
+        ("wiener_fixed_B12", "Wiener, fixed B=12"),
+        ("naive_bfp_B14", "Naive, BFP B=14") if "naive_bfp_B14" in d else ("naive_bfp_B16", "Naive, BFP B=16"),
+    ]
+    # Use B=12 BFP naive vs B=12 fixed naive & Wiener for apples-to-apples 12-bit comparison!
+    panels[-1] = ("naive_bfp_B12", "Naive, BFP B=12")
+    fig, axes = plt.subplots(1, 5, figsize=(6.5, 1.75))
+    vmin, vmax = float(d["sharp"].min()), float(d["sharp"].max())
+    for ax, (key, title) in zip(axes, panels):
+        img = np.clip(d[key], vmin, vmax)
+        ax.imshow(img, cmap="gray", vmin=vmin, vmax=vmax, interpolation="nearest")
+        ax.set_title(title, fontsize=7.8, loc="center", pad=3)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(True)
+            sp.set_color(AXIS)
+            sp.set_linewidth(0.6)
+    fig.tight_layout(w_pad=0.6)
+    save(fig, "deblur_grid")
+
+
 # ---------------------------------------------------------------- main
 
 def main() -> int:
@@ -518,6 +774,26 @@ def main() -> int:
     if psd is not None and fc and fm:
         pair("filter_pair", (p_organ_psd, psd), (p_filter_snr, fc, fm),
              ("(a) organ through a 1 kHz low-pass, N = 1024", "(b) filtering SNR vs word length"))
+
+    # Extension figures (BFP, convergent rounding, radar altimeter, 2-D FFT & deblurring)
+    bfp_sw, bfp_wk = load("bfp_sweep.csv"), load("bfp_weak_tone.csv")
+    if bfp_sw and bfp_wk:
+        pair("bfp_pair", (p_bfp_vs_N, bfp_sw), (p_bfp_weak, bfp_wk),
+             ("(a) SNR vs N at B = 16 (fixed vs BFP)", "(b) weak tone (−60 dB below 8-tone jammer)"))
+    alt_p, alt_f = load("altimeter_pulse.csv"), load("altimeter_fmcw.csv")
+    if alt_p and alt_f:
+        pair("altimeter_pair", (p_alt_pulse_err, alt_p), (p_alt_fmcw_margin, alt_f),
+             ("(a) pulse altimeter RMS range error (N = 4096)", "(b) FMCW weak-wall detection margin"))
+    alt_ex = load_npz("altimeter_example.npz")
+    if alt_ex is not None:
+        altimeter_spectra_figure(alt_ex)
+    f2_sw, deb = load("fft2_sweep.csv"), load("deblur.csv")
+    if f2_sw and deb:
+        pair("fft2_pair", (p_fft2_vs_N, f2_sw), (p_deblur_snr, deb),
+             ("(a) 2-D N × N FFT SNR at B = 16", "(b) 2-D motion deblurring (128 × 128, L = 9)"))
+    deb_ex = load_npz("deblur_examples.npz")
+    if deb_ex is not None:
+        deblur_grid_figure(deb_ex)
     return 0
 
 

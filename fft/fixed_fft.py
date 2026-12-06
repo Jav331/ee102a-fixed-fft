@@ -54,6 +54,30 @@ class FixedResult:
         return to_float(self.re, self.B) + 1j * to_float(self.im, self.B)
 
 
+@dataclass
+class BfpResult:
+    """Output of fixed_fft_bfp: B-bit words paired with a shared block exponent.
+
+    The unscaled transform value is (re + j*im) * 2^-(B-1) * 2^exp.
+    """
+
+    re: np.ndarray  # int64
+    im: np.ndarray  # int64
+    B: int
+    exp: int
+    overflow_count: int
+    stage_shifts: tuple = field(default=())
+    stage_exact: tuple = field(default=())
+
+    def to_dft(self) -> np.ndarray:
+        """Unscaled transform: approximates fft(x) for forward, N*ifft(X) for inverse."""
+        return (to_float(self.re, self.B) + 1j * to_float(self.im, self.B)) * (2.0 ** self.exp)
+
+    def to_complex(self) -> np.ndarray:
+        """Normalized transform: approximates fft(x)/N for forward, ifft(X) for inverse."""
+        return self.to_dft() / self.re.shape[-1]
+
+
 def twiddle_rom(N: int, Bw: int, mode: str = "round") -> tuple[np.ndarray, np.ndarray]:
     """Quantized twiddle table for an N-point FFT.
 
@@ -155,3 +179,102 @@ def fixed_fft(
     if inverse:
         ar, ai = ai, ar
     return FixedResult(ar, ai, B, overflow, tuple(exact))
+
+
+def butterfly_bfp_stage(blk_r, blk_i, wr, wi, B: int, *, twiddle_bits: int | None = None,
+                        mode: str = "round"):
+    """One radix-2 DIT stage with conditional Block Floating Point (BFP) scaling.
+
+    Computes full-precision unscaled butterfly outputs first. If every output
+    fits in B-bit Q1.(B-1) after shifting off the twiddle fraction bits f = Bw-1,
+    no divide-by-2 is applied (shifted = 0). Otherwise the entire stage divides
+    by 2 (shift = f + 1, shifted = 1) and saturates if needed.
+
+    Works on 2-D arrays (n_blocks, m) or batched arrays (..., n_blocks, m).
+    Returns (top_r, top_i, bot_r, bot_i, shifted, n_overflow, n_exact).
+    """
+    Bw = twiddle_bits or B
+    f = Bw - 1
+    lo, hi = int_range(B)
+    h = blk_r.shape[-1] >> 1
+    tr = blk_r[..., :h].astype(np.int64)
+    ti = blk_i[..., :h].astype(np.int64)
+    br = blk_r[..., h:].astype(np.int64)
+    bi = blk_i[..., h:].astype(np.int64)
+    bypass = np.arange(h) == 0
+
+    pr = np.where(bypass, br << f, br * wr - bi * wi)
+    pi = np.where(bypass, bi << f, br * wi + bi * wr)
+    tr_s, ti_s = tr << f, ti << f
+    raw = (tr_s + pr, ti_s + pi, tr_s - pr, ti_s - pi)
+
+    unscaled = [round_shift(v, f, mode) for v in raw]
+    need_scale = any(int(q.min()) < lo or int(q.max()) > hi for q in unscaled)
+    if need_scale:
+        shift = f + 1
+        mask = (1 << shift) - 1
+        outs, overflow, exact = [], 0, 0
+        for v in raw:
+            exact += int(np.count_nonzero((v & mask) == 0))
+            q, n = saturate(round_shift(v, shift, mode), B)
+            overflow += n
+            outs.append(q)
+        return (*outs, 1, overflow, exact)
+
+    mask = (1 << f) - 1
+    exact = sum(int(np.count_nonzero((v & mask) == 0)) for v in raw)
+    return (*unscaled, 0, 0, exact)
+
+
+def fixed_fft_bfp(
+    re,
+    im,
+    B: int,
+    *,
+    twiddle_bits: int | None = None,
+    mode: str = "round",
+    inverse: bool = False,
+) -> BfpResult:
+    """N-point Block Floating Point (BFP) fixed-point radix-2 DIT FFT.
+
+    Divides a stage by 2 ONLY when at least one butterfly output would overflow
+    B bits, tracking the total number of right shifts in `result.exp`.
+    """
+    re = np.asarray(re, dtype=np.int64)
+    im = np.asarray(im, dtype=np.int64)
+    if re.ndim != 1 or re.shape != im.shape:
+        raise ValueError("re and im must be 1-D arrays of equal length")
+    N = re.shape[0]
+    if not is_power_of_two(N):
+        raise ValueError(f"radix-2 FFT needs a power-of-two length, got {N}")
+    Bw = twiddle_bits or B
+    if B + Bw > 62:
+        raise ValueError("B + twiddle_bits must be <= 62 to stay exact in int64")
+    lo, hi = int_range(B)
+    if N and (min(int(re.min()), int(im.min())) < lo or max(int(re.max()), int(im.max())) > hi):
+        raise ValueError(f"inputs must be {B}-bit words in [{lo}, {hi}]")
+
+    if inverse:
+        re, im = im, re
+    wr_rom, wi_rom = twiddle_rom(N, Bw)
+
+    rev = bit_reverse_indices(N)
+    ar, ai = re[rev], im[rev]
+    exp, overflow, shifts, exact = 0, 0, [], []
+    for s in range(1, N.bit_length()):
+        m = 1 << s
+        wr, wi = wr_rom[:: N // m], wi_rom[:: N // m]
+        blk_r, blk_i = ar.reshape(-1, m), ai.reshape(-1, m)
+        top_r, top_i, bot_r, bot_i, sh, n_ovf, n_exact = butterfly_bfp_stage(
+            blk_r, blk_i, wr, wi, B, twiddle_bits=Bw, mode=mode
+        )
+        exp += sh
+        overflow += n_ovf
+        shifts.append(sh)
+        exact.append(n_exact / (2 * N))
+        ar = np.concatenate([top_r, bot_r], axis=1).reshape(N)
+        ai = np.concatenate([top_i, bot_i], axis=1).reshape(N)
+
+    if inverse:
+        ar, ai = ai, ar
+    return BfpResult(ar, ai, B, exp, overflow, tuple(shifts), tuple(exact))
