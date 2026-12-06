@@ -1,16 +1,18 @@
 \documentclass[11pt]{article}
-\usepackage[margin=0.80in]{geometry}
+\usepackage[margin=0.76in]{geometry}
 \usepackage{amsmath,amssymb}
 \usepackage{graphicx}
 \usepackage{booktabs}
-\usepackage[font=small,labelfont=bf]{caption}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
 \usepackage{microtype}
 \IfFileExists{kvdefinekeys.sty}{\usepackage[hidelinks]{hyperref}}{}
 
 \graphicspath{{figures/}}
-\renewcommand{\topfraction}{0.88}\renewcommand{\bottomfraction}{0.65}
-\renewcommand{\textfraction}{0.10}\renewcommand{\floatpagefraction}{0.75}
-\setlength{\textfloatsep}{8pt plus 2pt minus 3pt}
+\renewcommand{\topfraction}{0.92}\renewcommand{\bottomfraction}{0.75}
+\renewcommand{\textfraction}{0.08}\renewcommand{\floatpagefraction}{0.78}
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{7pt plus 2pt minus 2pt}
 \newcommand{\fig}[3][1.0]{%
   \begin{figure}[!tb]\centering\includegraphics[width=#1\linewidth]{#2}\caption{#3}\label{fig:#2}\end{figure}}
 \newcommand{\dB}{\,\mathrm{dB}}
@@ -341,8 +343,9 @@ In fixed-point image deblurring, the FFT quantization noise floor $\sigma_q^2(B,
 
 \fig{deblur_grid}{Visual $128\times 128$ motion deblurring ($L=9$ horizontal box blur) at $B=12$ bits. Fixed-scaling naive inversion fills the image with striped noise from the $\mathrm{sinc}$ nulls ($-3.1\dB$). Wiener regularization reduces the noise ($+7.1\dB$). Global 2-D BFP keeps naive inversion sharp at the same 12-bit word length ($+12.8\dB$).}
 
+\clearpage
 \section{Design Rules: So How Many Bits?}
-\begin{table}[!tb]\centering\footnotesize\setlength{\tabcolsep}{4.5pt}
+\begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{4.5pt}\renewcommand{\arraystretch}{0.88}
 \begin{tabular}{lccccc}\toprule
 Application / Target & Size & Fixed & BFP & Saved & Main Limit \\\midrule
 1-D tone, $60\dB$ SNR & $N=1024$ & 16 & 14 & 2 & Per-stage scaling \\
@@ -356,9 +359,9 @@ FMCW altimeter ($-46\dB$ wall, $<1.5\,\mathrm{mm}$) & $N=4096$ & 14 & 12 & 2 & C
 \end{tabular}
 \caption{Smallest word length $B$ (rounding) that meets each accuracy target across our 1-D, 2-D, radar, and imaging tests, for fixed per-stage scaling and Block Floating Point.}\label{tab:bits}
 \end{table}
-
+\vspace{-4pt}
 Table~\ref{tab:bits} summarizes five practical design rules from our measurements:
-\begin{enumerate}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+\begin{enumerate}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
 \item \textbf{Account for dimension:} Fixed scaling costs $0.5$ bits per doubling of $N$ in 1-D and $1.0$ full bit per doubling in 2-D.
 \item \textbf{Use Block Floating Point:} One shared exponent saves $2$ to $5$ bits on broadband, bursty, and 2-D signals. It also raises weak signals above the output-LSB floor.
 \item \textbf{Round instead of truncate:} Truncation bias costs about $1.5$ bits. Use convergent rounding (\texttt{round\_even}) to remove tie bias completely.
@@ -366,6 +369,7 @@ Table~\ref{tab:bits} summarizes five practical design rules from our measurement
 \item \textbf{Match regularization to word length:} Near spectral zeros, quantization noise sets the minimum safe Wiener parameter $\lambda$.
 \end{enumerate}
 
+\vspace{-10pt}
 \section{Conclusion}
 Signals-and-systems theory predicts fixed-point FFT accuracy to fractions of a decibel when the model matches the real datapath.
 Quantization acts as additive noise.
@@ -374,11 +378,13 @@ Linearity and superposition predict coherent rounding and truncation bias.
 Parseval's theorem connects input power to 1-D and 2-D output SNR.
 The correlation and convolution theorems carry this noise analysis directly into audio filtering, radar altimetry, and 2-D image deblurring.
 
+\vspace{-8pt}
 \paragraph{Limitations.}
 Our busy-signal noise models are conservative on sparse spectra because intermediate zeros round with zero error.
 Appendix~\ref{app:hw} reports generic gate counts for an unrolled 16-point fixed-scaling FFT.
 Future work can extend the SystemVerilog RTL to pipelined BFP control and real ASIC or FPGA cell libraries.
 
+\vspace{-8pt}
 \paragraph{Team Contributions and Reproducibility.}
 Javed Chowdhury built the 1-D fixed-point FFT core, the fixed-scaling noise model, and the HW6/HW7 audio experiments.
 He also built the SystemVerilog RTL verification and Yosys synthesis appendix.
@@ -387,8 +393,9 @@ He also built the fixed-point radar altimeter and 2-D motion deblurring studies,
 All 165 Python tests and 9 RTL tests pass.
 The scripts \texttt{experiments.sweep}, \texttt{experiments.audio}, \texttt{experiments.bfp}, \texttt{experiments.altimeter}, \texttt{experiments.image2d}, and \texttt{make\_figures.py} regenerate every table and figure.
 
-\vspace{-6pt}
-\begin{thebibliography}{9}\footnotesize\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}
+\begingroup
+\renewcommand{\section}[2]{\par\vspace{6pt}\noindent{\Large\bfseries #2}\par\vspace{3pt}}
+\begin{thebibliography}{9}\footnotesize\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\setlength{\parsep}{0pt}
 \bibitem{os} A.~V.~Oppenheim and R.~W.~Schafer, \emph{Discrete-Time Signal Processing}, 3rd ed.,
 Pearson, 2010, Sec.~9.7 (effects of finite register length in FFTs).
 \bibitem{welch} P.~D.~Welch, ``A fixed-point fast Fourier transform error analysis,''
@@ -397,6 +404,7 @@ Pearson, 2010, Sec.~9.7 (effects of finite register length in FFTs).
 series,'' \emph{Math.\ Comp.}, vol.~19, pp.~297--301, 1965.
 \bibitem{wk} B.~Widrow and I.~Koll\'ar, \emph{Quantization Noise}, Cambridge University Press, 2008.
 \end{thebibliography}
+\endgroup
 
 \clearpage
 \appendix
