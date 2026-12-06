@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# Course data (from Canvas; not redistributed)
+data/*.dat
+data/*.mp3
+
+# Generated audio
+*.wav
+
+# LaTeX build artifacts
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.bbl
+report/*.blg
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+
+# RTL build outputs
+rtl/obj_dir/
+rtl/sim_build/
+rtl/*.vcd
+rtl/*.fst
+rtl/results.xml
+
+# RTL generated sources and simulation builds
+rtl/build/
+rtl/**/*.result.xml

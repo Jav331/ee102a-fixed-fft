@@ -1,0 +1,340 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\renewcommand{\topfraction}{0.85}\renewcommand{\bottomfraction}{0.6}
+\renewcommand{\textfraction}{0.12}\renewcommand{\floatpagefraction}{0.75}
+\setlength{\textfloatsep}{10pt plus 2pt minus 4pt}
+\newcommand{\fig}[3][1.0]{%
+  \begin{figure}[!tb]\centering\includegraphics[width=#1\linewidth]{#2}\caption{#3}\label{fig:#2}\end{figure}}
+\newcommand{\dB}{\,\mathrm{dB}}
+
+\title{How Many Bits Does an FFT Need?\\[2pt]
+\large Word-length effects in a bit-accurate fixed-point FFT}
+\author{Javed Chowdhury\\EE102A Signals and Systems I, Stanford University, Fall 2026}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+I built a bit-accurate model of a radix-2 FFT that uses $B$-bit fixed-point arithmetic with a divide-by-2
+after every stage, the way hardware avoids overflow. I then derived a quantization-noise model that counts
+the rounding points this datapath actually has. Across $N=64$ to $4096$ and both rounding and truncation,
+the model predicts the measured output SNR to within $0.3\dB$ for $B\ge 12$. The textbook model is $1.2\dB$
+optimistic at small $N$ and about $10\dB$ wrong for truncation, because it ignores the bias of the
+roundings, which adds coherently. The answer to the title question is a simple rule: each bit buys $6\dB$,
+and each factor of 4 in $N$ costs one bit, so
+$\mathrm{SNR}\approx 6.02(B-1)+10\log_{10}(3P)-10\log_{10}N$. Signals with sparse spectra beat this
+prediction, because intermediate values that are exactly zero round with no error. The same output-LSB
+floor caps the spur-free dynamic range at $6.02B-13\dB$ and erases a tone $60\dB$ below a strong tone
+when $B\lesssim 12$. On the course recordings, an extended model predicts fixed-point fast convolution
+and HW7-style filtering to within about $2\dB$ for $B\ge12$.
+\end{abstract}
+
+\section{Introduction}
+MATLAB and numpy compute FFTs in 64-bit floating point. Hardware in phones, radios, radar and audio
+chips usually uses 12- to 24-bit fixed point, because every bit costs area, power and speed. Fewer bits
+mean a larger error. The question is how much larger, and whether signals-and-systems theory can predict it.
+
+This project answers that with measurement and theory side by side: a bit-accurate fixed-point
+radix-2 FFT, verified against a floating-point FFT written from scratch; a noise analysis that tracks
+noise \emph{power} through the stages and \emph{bias} through linearity; sweeps of $B=8$ to $24$ bits
+and $N=64$ to $4096$ points with the theory overlaid; and applications to the course audio.
+
+\section{Background}
+\paragraph{DFT and radix-2 FFT.} The DFT $X[k]=\sum_{n=0}^{N-1}x[n]\,W_N^{nk}$ with $W_N=e^{-j2\pi/N}$ costs
+$N^2$ complex multiplies. Splitting $x$ into even and odd samples gives two half-length DFTs $E,O$ and
+the \emph{butterfly}
+\begin{equation}
+X[k]=E[k]+W_N^k O[k],\qquad X[k+N/2]=E[k]-W_N^k O[k].
+\end{equation}
+Repeating the split~\cite{ct} gives $\log_2 N$ stages of $N/2$ butterflies each, so $\tfrac N2\log_2N$ multiplies.
+For $N=4096$ that is $24{,}576$ instead of $16.8$ million, about $680\times$ fewer. My implementation
+bit-reverses the input and then runs the stages in place (decimation in time). Stage $s$ combines blocks
+of size $m=2^s$ using the twiddle factors $W_m^j$, $j=0,\dots,m/2-1$.
+
+\paragraph{Fixed point and quantization noise.} A $B$-bit word $q\in[-2^{B-1},2^{B-1}-1]$ represents
+$q\,\Delta$ with $\Delta=2^{-(B-1)}$ (format Q1.$(B{-}1)$), so values lie in $[-1,1-\Delta]$. Rounding to
+this grid is the amplitude counterpart of sampling in time. Its error is well modelled as additive white
+noise, uniform on $[-\Delta/2,\Delta/2)$, with power $\Delta^2/12$~\cite{wk}. For a full-scale sinusoid (power
+$1/2$) this gives the familiar $\mathrm{SNR}=10\log_{10}\frac{1/2}{\Delta^2/12}=6.02B+1.76\dB$.
+
+\paragraph{Why scale.} $|X[k]|$ can reach $N\max|x|$, so an unscaled fixed-point FFT overflows. Dividing
+by 2 in every butterfly keeps every value in range: $|a\pm Wb|/2\le(|a|+|b|)/2<1$. The price is that the
+output is $X[k]/N$. The signal shrinks stage by stage while every stage adds new rounding noise.
+
+\section{The bit-accurate fixed-point FFT}
+Data are $B$-bit integers, real and imaginary parts separately. Twiddles come from a precomputed table
+(a ROM) of $B_w$-bit words, with $B_w=B$ unless stated otherwise. Each butterfly forms its result at full
+integer precision and rounds \emph{once}:
+\begin{equation}
+\text{top}'=\mathcal R\!\left[\frac{t\,2^{f}+W b}{2^{f+1}}\right],\qquad
+\text{bot}'=\mathcal R\!\left[\frac{t\,2^{f}-W b}{2^{f+1}}\right],\qquad f=B_w-1,
+\label{eq:butterfly}
+\end{equation}
+where $t,b,W$ are integers and $\mathcal R$ is either \emph{round} (half up: add half an LSB, then drop
+bits) or \emph{truncate} (drop bits, i.e.\ floor). Results saturate, and any saturation is counted.
+Three design decisions matter for the analysis:
+(i) $W^0=1$ does not fit in Q1.$(B_w{-}1)$, so the $j=0$ butterfly skips the multiplier, and $W=-j$ is
+exact in the table;
+(ii) the one rounding per output in~\eqref{eq:butterfly} removes both the product's extra fraction bits
+and the halving bit;
+(iii) the inverse FFT uses the swap identity $\mathrm{IDFT}(X)=\mathrm{swap}(\mathrm{DFT}(\mathrm{swap}\,X))/N$
+with $\mathrm{swap}(a+jb)=b+ja$. Swapping needs no negation, which would overflow on $-1$.
+
+\paragraph{Verification.} The floating-point reference FFT matches \texttt{numpy.fft} to $10^{-12}$
+relative error for $N=1$ to $4096$. The fixed-point FFT at $B=30$ matches it to $10^{-7}$.
+Hand-computed test vectors pin the exact bit-level behaviour, including the rounding ties. The sweep
+covers 714 configurations ($B=8$--$24$, $N=64$--$4096$, three signals, two rounding modes) and records
+\emph{zero} overflows. All of this runs as 149 automated tests.
+
+\paragraph{Measurement.} The arithmetic SNR is $\sum_k|X_{\mathrm{float}}[k]/N|^2\big/\sum_k|Y[k]-X_{\mathrm{float}}[k]/N|^2$,
+where $Y$ is the fixed-point output and $X_{\mathrm{float}}$ is the float FFT of the \emph{same quantized}
+input. Noise energies are summed over 20 random trials before taking the ratio, so the averaging happens
+in power, not in dB. Including the input quantization changes this SNR by at most $0.03\dB$. The test
+signals have amplitude $0.9$:
+complex white noise with real and imaginary parts uniform on $\pm0.9/\sqrt2$ (the input model of
+Oppenheim and Schafer), a real tone at a random off-bin frequency, and a real tone exactly on a bin.
+
+\section{Noise analysis}
+\paragraph{One rounding.} If a rounding drops $S$ low bits that are uniformly random, its error, in units
+of $\Delta$, lies on a grid of spacing $2^{-S}$ and has
+\begin{equation}
+\mathbb E[e]=\begin{cases}+2^{-(S+1)}&\text{round}\\-\left(\tfrac12-2^{-(S+1)}\right)&\text{truncate}\end{cases},
+\qquad \mathrm{Var}[e]=\frac{1-4^{-S}}{12}.
+\end{equation}
+In a butterfly with a non-trivial twiddle, the product carries $f$ extra bits, so $S=B_w$. Then the error is
+essentially uniform: variance $\Delta^2/12$, mean $\approx0$ for round and $-\Delta/2$ for truncate. With
+$W=1$ or $W=-j$ the sum is an exact integer and only the halving bit is dropped, so $S=1$. A tie then
+happens half the time, giving variance $\Delta^2/16$ and mean $\pm\Delta/4$. In stage $s$ these trivial
+butterflies ($j=0$ and $j=m/4$) make up a fraction $\tau_s=\min(1,2^{2-s})$: all of stages 1 and 2, and
+a shrinking share after that.
+
+\paragraph{Propagation of noise power.} Noise added at stage $s$ passes through the remaining $\nu-s$
+stages ($\nu=\log_2N$). Each later stage forms $(a\pm Wb)/2$ from two independent noisy inputs, so the
+noise power goes from $\sigma^2$ to $(\sigma^2+\sigma^2)/4=\sigma^2/2$. Summing the zero-mean part over
+all $N$ output bins,
+\begin{equation}
+E_{\mathrm{rand}}=N\Delta^2\sum_{s=1}^{\nu}2\,v_s\,2^{-(\nu-s)},\qquad
+v_s=\tau_s\,\tfrac{1-4^{-1}}{12}+(1-\tau_s)\,\tfrac{1-4^{-B_w}}{12},
+\label{eq:erand}
+\end{equation}
+where the 2 counts the real and imaginary parts. With every $v_s=1/12$ this reduces to Oppenheim and
+Schafer's $N\frac{\Delta^2}{3}\left(1-\frac1N\right)$~\cite{os,welch}: the noise grows in proportion to $N$.
+
+\paragraph{Bias, by superposition.} The mean error is deterministic and the same in every block of a
+stage, so it does not average out. It adds coherently. Because the remaining stages are linear, the
+expected output error is the sum over stages of each stage's mean pattern $\boldsymbol\mu_s$ pushed
+through the remaining (exact, scaled) stages $T_s$, and
+$E_{\mathrm{bias}}=\|\sum_s T_s\boldsymbol\mu_s\|^2$. I evaluate this sum numerically once per $(N,
+\text{mode})$. For rounding it is small, since only the ties in trivial butterflies are biased. For
+truncation it dominates, since every output carries $-\Delta/2$.
+
+\paragraph{Twiddle quantization.} A non-trivial butterfly multiplies by $W+\varepsilon$, where
+$\varepsilon$ is the table's known rounding error. This adds an error proportional to the signal. The
+signal power reaching stage $s$ is $P\,2^{-(s-1)}$, where $P=\overline{|x[n]|^2}$, and the error
+propagates like~\eqref{eq:erand}. In total
+$E_{\mathrm{tw}}=\frac P2\sum_s(1-\tau_s)\,\overline{|\varepsilon|^2}_s$.
+
+\paragraph{Prediction.} By Parseval, $\sum_k|X[k]/N|^2=\frac1N\sum_n|x[n]|^2=P$, so
+\begin{equation}
+\mathrm{SNR}=\frac{P}{E_{\mathrm{rand}}+E_{\mathrm{bias}}+E_{\mathrm{tw}}}
+\;\approx\;6.02(B-1)+10\log_{10}(3P)-10\log_{10}N\ \ \mathrm{dB},
+\label{eq:rule}
+\end{equation}
+where the approximation is the large-$N$, rounding, $B_w=B$ limit. It is within $0.5\dB$ of the full
+model for $N\ge256$. The model assumes the butterfly inputs are \emph{busy}, meaning the dropped bits look
+random. Section~\ref{sec:sparse} shows what happens when they are not.
+
+\section{Results}
+\fig{core_pair}{Core result: measured output SNR (markers) against word length for $N=256,1024,4096$,
+with the model of Eq.~\eqref{eq:rule} (lines), rounding. (a) White-noise input; the fitted slope is
+$6.025\dB$ per bit. (b) A real tone at a random off-bin frequency, against the ideal $B$-bit quantizer.
+At $B=16$ the FFT costs $31$, $37$ and $43\dB$ ($5$ to $7$ bits) relative to simply quantizing the input.}
+
+\paragraph{Word length.} Figure~\ref{fig:core_pair} is the main result. Every extra bit buys
+$6.02\dB$, as for a plain quantizer, and the model lines pass through the measurements. With a tone
+(Fig.~\ref{fig:core_pair}b) the agreement is just as good: the mean residual is $0.27\dB$ for $B\ge12$,
+because an off-bin tone leaks into every bin and so keeps the butterflies busy. The gap to the ideal
+quantizer line is what the FFT itself costs. It is $10\log_{10}N$ plus a constant, so 5 to 7 bits for
+typical sizes.
+
+\fig{snr_vs_N}{SNR against FFT size at fixed $B$. The measured slope is $-2.82$ to $-2.85\dB$ per
+doubling, which the model reproduces. It is slightly less than $3\dB$ because trivial butterflies,
+whose rounding noise is smaller ($\Delta^2/16$), make up a larger share of a small FFT.}
+\paragraph{FFT size.} Figure~\ref{fig:snr_vs_N} confirms the textbook trend: noise-to-signal grows in
+proportion to $N$, so about $3\dB$, or half a bit, is lost per doubling. Quadrupling $N$ costs one bit.
+
+\fig{theory_residuals}{Measured minus predicted SNR for this model (filled) and the textbook model
+(open). Rounding: this model is within $0.27\dB$ for $B\ge12$, while the textbook model is optimistic by
+$1.2\dB$ at $N=64$, shrinking to $0.07\dB$ at $N=4096$. Truncation: this model stays within $0.1\dB$,
+and the textbook model misses by $8.7$ to $9.9\dB$.}
+\paragraph{Model accuracy and truncation.} Figure~\ref{fig:theory_residuals} shows why counting the
+actual rounding points matters. For rounding, the textbook model treats every rounding as $\Delta^2/12$
+and so misses the cheaper trivial butterflies, which dominate small FFTs. For truncation it misses
+completely: truncating in the butterfly costs $9.0$ to $9.9\dB$ ($\approx1.5$ bits) relative to rounding
+at $B=16$, not the $6\dB$ the variance alone would suggest. Each truncation is biased by $-\Delta/2$, and
+those biases add coherently through the linear stages. Superposition captures this exactly.
+
+\fig{stage_exact}{Fraction of butterfly outputs per stage whose rounding is exact (error $0$), for
+$N=1024$, $B=16$. White noise and an off-bin tone follow the busy-signal expectation $\tau_s/2$ (ties in
+trivial butterflies). An on-bin tone has 72--95\% exact roundings from stage 4 on.}
+\paragraph{Sparse signals beat the model.}\label{sec:sparse} A tone exactly on a bin measures $6.7$ to
+$13\dB$ \emph{better} than predicted. Figure~\ref{fig:stage_exact} shows why. In decimation in time,
+stage $s$ computes $2^s$-point DFTs of decimated copies of the input, and for an on-bin tone each copy's
+spectrum is concentrated in one or two bins. The other values hold only input-quantization noise, and the
+per-stage halving shrinks that noise below one LSB until it rounds to exactly zero. From then on those
+zeros add no further noise. The model's busy-signal assumption fails, conservatively. Real recordings
+behave like the off-bin tone.
+
+\fig{floor_pair}{The output LSB as a hard floor. (a) Spur-free dynamic range of an on-bin tone: every
+$N$ lands on the line set by the tone's bin ($A/2=0.45$ after the $1/N$ scaling) over a single output
+LSB, $20\log_{10}(0.45/\Delta)=6.02B-13.0\dB$. Input quantization alone would allow far more (dashed).
+(b) Detecting a tone $60\dB$ below a strong one (worst of 10 trials). Below $B\approx12$ the weak
+tone's bin rounds to exactly zero (triangles). It is detected in every trial for $B\ge14$ ($B\ge13$ at
+$N=1024$).}
+\paragraph{The output LSB is a hard floor.} Per-stage scaling leaves the output with a fixed resolution
+$\Delta$, while the signal in each bin has shrunk by $1/N$. Two consequences follow. First, the largest
+spur is a single output LSB, so SFDR equals $6.02B-13.0\dB$ for every $N$ (Fig.~\ref{fig:floor_pair}a).
+Second, a weak tone survives only if its bin, $|X_w/N|=4.5\times10^{-4}$ ($-67\dB$), exceeds one LSB,
+which needs $B-1>67/6.02$, i.e.\ $B\ge13$. Figure~\ref{fig:floor_pair}b shows exactly that threshold. These
+limits come from the scaling choice, and block floating point would raise both.
+
+\paragraph{Twiddle ROM width.} With $B=20$ data, a $B_w=16$ twiddle table costs $0.4$ to $0.9\dB$ and
+$B_w=12$ about $15$ to $18\dB$; the model tracks this to within $1.5\dB$ (the table's errors are fixed per
+entry, not random). The ROM can be about 4 bits narrower than the data path at under $1\dB$ cost.
+
+\section{Applications on the course recordings}
+The three recordings come from the HW6 and HW7 handouts (chord: 8820\,Hz; cacophony: 24\,kHz; organ:
+8\,kHz). Every sample lies on a $1/32768$ grid, so the sources are themselves 16-bit. Each recording is
+scaled to a $0.9$ peak before quantization, as an input gain stage would.
+
+\fig{chord_spectra}{The C-major chord (HW7 \#3) through an 8192-point fixed-point FFT. Bins that round to
+zero are not drawn. At $B=8$ the output LSB is $-42\dB$: only E4 and a few overtones survive, and the C4
+and G4 fundamentals vanish. At $B=12$ all three notes and the overtones to 1.6\,kHz appear. At $B=16$ the
+spectrum is faithful down to $-90\dB$.}
+\paragraph{Spectra.} Figure~\ref{fig:chord_spectra} makes the output-LSB floor visible on real music. A
+note survives only if its bin exceeds $\Delta$, so dropping 4 bits raises the floor by $24\dB$ and
+erases everything below it.
+
+\paragraph{Fast convolution.} By the convolution theorem, $y=x*h\Leftrightarrow Y[k]=X[k]H[k]$. I
+low-pass filter the organ (129-tap FIR, 1\,kHz cutoff) by overlap-add with block length $L=N-M+1$. Each
+block goes through a scaled forward FFT (giving $X/N$), a $B$-bit multiply by a stored $H$, and an
+\emph{unscaled} inverse FFT, which gives $N\cdot\mathrm{IDFT}(XH/N)=x*h$ back in input units. In floating
+point this structure matches direct \texttt{np.convolve} to $310\dB$, which is machine precision.
+Figure~\ref{fig:filter_pair}b shows the fixed-point version: again about $6\dB$ per bit, falling with $N$.
+
+\fig{filter_pair}{Fixed-point filtering. (a) Organ through the 1\,kHz low-pass ($N=1024$). The
+fixed-point noise is white, so it fills the stopband. Relative to the input's stopband, the output is
+$22\dB$ \emph{louder} at $B=8$ and level at $B=12$, and $23\dB$ quieter at $B=16$ and $62\dB$ at $B=24$,
+while the float filter keeps the stopband far below the input. (b) Filtering SNR against $B$: organ
+low-pass by overlap-add (circles) and F-major extraction from the cacophony with one 65536-point FFT and
+a brick-wall mask (diamonds). Lines are the extended model, within $1.8\dB$ for $B\ge12$.}
+\paragraph{When does a filter leak?} The rounding noise from the inverse FFT and the multiply is white, so
+it lands in the stopband as easily as in the passband. Figure~\ref{fig:filter_pair}a shows the stopband
+filling up. At 12 bits the ``low-pass'' passes as much energy above 1.3\,kHz as the organ had to begin with.
+
+\paragraph{Extending the model to filtering.} Forward-FFT noise is shaped by $|H|^2$. The multiply adds
+$2\cdot\Delta^2/12$ per bin, but only where $H\ne0$, since a product with zero is exact. The unscaled
+inverse sums all $N$ bins and adds its own rounding, whose power doubles at every later stage, and
+overlap-add stacks $N/L$ blocks on each output sample. One more ingredient turned out to be essential.
+The F-major mask keeps 162 of 65536 bins, so most inverse butterflies add zero to zero and round
+exactly, which is the sparse effect from Section~\ref{sec:sparse} again. A stage-$s$ block of the inverse
+sees only the bins congruent modulo $N/2^s$, so it rounds only if one of those is non-zero. Counting the
+active blocks from the known support of $H$ moves the prediction from $10.5\dB$ pessimistic to within
+$1.4\dB$ ($B\ge12$).
+
+\paragraph{F major from the cacophony (HW7 \#4).} Done in fixed point with one 65536-point FFT, the
+extraction gives $-2.6\dB$ SNR at $B=8$ (destroyed), $18\dB$ at 12, $43\dB$ at 16 and $91\dB$ at 24.
+The large transform costs about 8 bits relative to the 256-point overlap-add, as Eq.~\eqref{eq:rule}
+predicts ($10\log_{10}(65536/256)=24\dB$). WAV files of every version are produced for listening
+(\texttt{results/audio}). In the F-major extraction, $B=8$ sounds staticky and eerie next to the crisp
+floating-point version. As $B$ rises through 10, 12 and 16 the static fades and the chord becomes clearer.
+The organ behaves the same way: the floating-point output sounds like a real organ, the sound turns
+staticky as $B$ drops from 16 to 8, and at $B=8$ the background static makes the music hard to hear.
+
+\section{So how many bits?}
+\begin{table}[h]\centering\small
+\begin{tabular}{lcccc}\toprule
+Target SNR & $N=256$ & $N=1024$ & $N=4096$ & $N=65536$\\\midrule
+$40\dB$ & 12 & 13 & 14 & 16\\
+$60\dB$ & 15 & 16 & 17 & 19\\
+$80\dB$ & 19 & 20 & 21 & 23\\
+$96\dB$ (CD quality) & 21 & 22 & 23 & 25\\\bottomrule
+\end{tabular}
+\caption{Smallest word length $B$ that meets an output SNR target, for a tone of amplitude 0.9 and
+rounding, from the validated model.}\label{tab:bits}
+\end{table}
+Table~\ref{tab:bits} answers the title question for a tone. The pattern is Eq.~\eqref{eq:rule}: start
+from the target SNR, add $10\log_{10}N$, and divide by $6\dB$ per bit. A 1024-point FFT therefore needs
+16 bits for $60\dB$ and 22 for CD-quality $96\dB$, about 6 bits more than the signal itself. Three further
+rules came out of the experiments. Round, don't truncate: truncation's bias costs about 1.5 bits.
+Spectral purity is capped by the output LSB: SFDR is $6.02B-13\dB$, and a weak line is lost once it falls
+below $2^{-(B-1)}$ after the $1/N$ scaling, which block floating point or partial scaling would relieve.
+And the twiddle ROM can be about 4 bits narrower than the data path.
+
+\section{Conclusion}
+A fixed-point FFT behaves the way signals-and-systems tools predict, provided the noise is counted at
+the rounding points that actually exist. Rounding acts as additive noise (quantization). Its power halves
+through each scaled stage (energy and power), its bias propagates by superposition (linearity), Parseval
+ties the output SNR to the input power, and the convolution theorem carries all of it into filtering.
+The model predicts the measurement to within $0.3\dB$ for busy signals. Where it fails, it fails for an
+identifiable reason: sparse data round exactly. That same mechanism sets the output-LSB floor that limits
+SFDR and weak-signal detection.
+
+\paragraph{Limitations.} The noise model assumes busy butterfly inputs, so it is conservative for
+sparse signals. Only one scaling strategy (divide by 2 at every stage) and one rounding tie rule (half up)
+were studied. Hardware cost is measured only for a 16-point FFT, in generic gates
+(Appendix~\ref{app:hw}).
+
+\paragraph{Reproducibility.} The repository's 149 model tests and 9 RTL tests run with \texttt{pytest},
+and four scripts (\texttt{experiments.sweep}, \texttt{experiments.audio}, \texttt{rtl.synth},
+\texttt{make\_figures.py}) regenerate every result and figure.
+
+\begin{thebibliography}{9}\footnotesize\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}
+\bibitem{os} A.~V.~Oppenheim and R.~W.~Schafer, \emph{Discrete-Time Signal Processing}, 3rd ed.,
+Pearson, 2010, Sec.~9.7 (effects of finite register length in FFTs).
+\bibitem{welch} P.~D.~Welch, ``A fixed-point fast Fourier transform error analysis,''
+\emph{IEEE Trans.\ Audio Electroacoust.}, vol.~17, no.~2, pp.~151--157, 1969.
+\bibitem{ct} J.~W.~Cooley and J.~W.~Tukey, ``An algorithm for the machine calculation of complex Fourier
+series,'' \emph{Math.\ Comp.}, vol.~19, pp.~297--301, 1965.
+\bibitem{wk} B.~Widrow and I.~Koll\'ar, \emph{Quantization Noise}, Cambridge University Press, 2008.
+\end{thebibliography}
+
+\clearpage
+\appendix
+\section{Hardware: the same arithmetic in gates}\label{app:hw}
+The Python model is meant to be bit-accurate, so I checked it against hardware. A SystemVerilog
+butterfly (\texttt{rtl/butterfly.sv}) implements Eq.~\eqref{eq:butterfly} with full-precision products in
+$B+B_w+3$ bits, one round-half-up (or floor) shift, saturation, and the $W^0$ bypass. A script writes a
+fully unrolled 16-point FFT that instantiates it, with twiddle constants from the same ROM function the
+Python model uses.
+
+\paragraph{Verification.} cocotb testbenches drive Verilator and compare every output, including the
+overflow flag, against the Python model. Each of five butterfly configurations ($B$ and $B_w$ from 8 to
+24, rounding and truncation) gets 3000 random vectors, weighted toward full-scale values (saturation)
+and small values (ties and exact cases). Each of four FFT configurations (three 16-point, one 8-point) gets 300 input vectors. All
+16{,}200 vectors match bit for bit. To confirm the bench can fail, I planted a rounding bug (adding
+$2^{S-2}$ instead of $2^{S-1}$). It was caught in 2238 of 3000 vectors in one butterfly configuration.
+
+\paragraph{Cost.} Yosys synthesizes each design to generic two-input gates (Fig.~\ref{fig:hw_pair}).
+The butterfly grows as $B^{1.9}$, close to the $B^2$ of its four $B\times B_w$ multipliers. The 16-point
+FFT contains 32 butterflies but costs only about five butterflies' worth of gates, and it grows more
+slowly ($B^{1.6}$). The likely reason is that 22 of its butterflies have $W=1$ or $-j$ and the other ten
+multiply by constants, which synthesis can simplify. Its measured SNR still rises $6.02\dB$ per bit,
+so accuracy is linear in $B$ while cost is not: a decibel costs about 560 gates on average from $B=8$ to 16 and
+about 860 from 16 to 24 (individual 2-bit steps scatter widely). Going from 8 to 24 bits buys $96\dB$ for $5.9\times$ the gates. These are combinational gate
+counts for a small transform, not area or timing in a real cell library, so they show the trend rather
+than a design point.
+\begin{figure}[!b]\centering\includegraphics[width=\linewidth]{hw_pair}
+\caption{(a) Gate count against word length for one general butterfly and the unrolled 16-point FFT
+(Yosys, generic cells), with fitted power laws. (b) Measured SNR of the 16-point FFT (white noise, 400
+trials) against its gate count.}\label{fig:hw_pair}\end{figure}
+\end{document}
