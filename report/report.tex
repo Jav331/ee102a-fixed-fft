@@ -382,20 +382,16 @@ Linearity and superposition predict coherent rounding and truncation bias.
 Parseval's theorem connects input power to 1-D and 2-D output SNR.
 The correlation and convolution theorems carry this noise analysis directly into audio filtering, radar altimetry, and 2-D image deblurring.
 
-\vspace{-8pt}
+\vspace{-4pt}
 \paragraph{Limitations.}
 Our busy-signal noise models are conservative on sparse spectra because intermediate zeros round with zero error.
 Appendix~\ref{app:hw} reports generic gate counts for an unrolled 16-point fixed-scaling FFT.
 Future work can extend the SystemVerilog RTL to pipelined BFP control and real ASIC or FPGA cell libraries.
 
-\vspace{-8pt}
-\paragraph{Team Contributions and Reproducibility.}
-Javed Chowdhury built the 1-D fixed-point FFT core, the fixed-scaling noise model, and the HW6/HW7 audio experiments.
-He also built the SystemVerilog RTL verification and Yosys synthesis appendix.
-Adam Alhousiki added convergent rounding, 1-D and 2-D Block Floating Point, and their exact noise models.
-He also built the fixed-point radar altimeter and 2-D motion deblurring studies, and he updated the figures and report.
+\vspace{-4pt}
+\paragraph{Reproducibility.}
 All 170 Python tests and 9 RTL tests pass.
-The scripts \texttt{experiments.sweep}, \texttt{experiments.audio}, \texttt{experiments.bfp}, \texttt{experiments.altimeter}, \texttt{experiments.image2d}, and \texttt{make\_figures.py} regenerate every table and figure.
+The five scripts in \texttt{experiments/} (\texttt{sweep}, \texttt{audio}, \texttt{bfp}, \texttt{altimeter}, and \texttt{image2d}) plus \texttt{make\_figures.py} regenerate every table and figure.
 
 \begingroup
 \renewcommand{\section}[2]{\par\vspace{6pt}\noindent{\Large\bfseries #2}\par\vspace{3pt}}
