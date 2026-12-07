@@ -29,7 +29,8 @@
 We build a bit-accurate fixed-point radix-2 FFT model for 1-D and 2-D transforms.
 The model includes fixed per-stage scaling, Block Floating Point (BFP), and three rounding rules: round-half-up, convergent round-half-to-even, and two's-complement truncation.
 We derive closed-form noise models that count each rounding point in the datapath, calculate random noise power by energy scaling, and calculate bias by superposition.
-Across $N=64$ to $4096$ in 1-D and $16\times 16$ to $256\times 256$ in 2-D, these models predict measured output SNR to within $0.3\dB$ for $B\ge 12$.
+For $B\ge 12$, these models predict \texttt{round} and \texttt{truncate} SNR to within $0.4\dB$ (mean $0.05\dB$) across all tested 1-D and 2-D sizes.
+For \texttt{round\_even}, the models stay within $0.45\dB$ in 1-D and $0.72\dB$ in 2-D.
 With fixed scaling, each bit adds $6.02\dB$, while size $N$ costs $10\log_{10}N\dB$ in 1-D and $20\log_{10}N\dB$ in 2-D.
 With BFP, wideband signals grow by $\sqrt{2}$ per stage, so BFP scales on about half of the stages.
 
@@ -52,7 +53,7 @@ This two-person study combines theory, bit-accurate simulation, and hardware ver
 \begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
 \item \textbf{Core 1-D FFT and noise model:} We build a bit-accurate radix-2 decimation-in-time (DIT) FFT and check it against a float FFT. We derive an exact noise model for trivial butterflies, rounding bias, truncation bias, twiddle ROM width, and sparse spectra.
 \item \textbf{Architecture extensions:} We add convergent rounding (round-half-to-even) to remove tie bias. We add 1-D and 2-D Block Floating Point (BFP) and derive their exact noise models.
-\item \textbf{Three EE102A applications:} We run HW6/HW7 audio fast convolution and spectral masking. We also run Week~9 pulse and FMCW altimeters with parabolic interpolation, and HW8 2-D motion deblurring.
+\item \textbf{Three EE102A applications:} We run HW6/HW7 audio fast convolution and spectral masking. We also run Week~9 pulse and FMCW altimeters with parabolic interpolation, and 2-D motion deblurring that extends HW8 FFT convolution.
 \item \textbf{Hardware check (Appendix~\ref{app:hw}):} We verify SystemVerilog RTL bit-for-bit against Python with cocotb and Verilator, and we measure generic gate counts in Yosys.
 \end{itemize}
 
@@ -116,7 +117,7 @@ Four implementation choices control the exact noise behavior:
 Our float FFT matches \texttt{numpy.fft} to $10^{-12}$ relative error.
 At high $B$, our fixed-point 1-D and 2-D FFTs match float to $10^{-6}$--$10^{-7}$.
 All 1-D and 2-D sweeps record zero overflows for both fixed scaling and BFP.
-We verify the Python modules with 165 automated unit tests (and 9 RTL tests).
+We verify the Python modules with 170 automated unit tests (and 9 RTL tests).
 We measure arithmetic SNR as
 $\sum_k|X_{\mathrm{float}}[k]/N|^2\big/\sum_k|Y[k]-X_{\mathrm{float}}[k]/N|^2$,
 where $X_{\mathrm{float}}$ is the float FFT of the \emph{same quantized} input.
@@ -240,7 +241,7 @@ So the ROM can be $4$ bits narrower than the data path.
 \paragraph{Block Floating Point and convergent rounding.}
 Figure~\ref{fig:bfp_pair}a tests Eq.~\eqref{eq:bfp} on white noise from $N=64$ to $4096$ at $B=16$.
 BFP shifts on only $6.0$ of $10$ stages at $N=1024$ and $7.0$ of $12$ stages at $N=4096$.
-Measured SNR matches Eq.~\eqref{eq:bfp} to within $0.01\dB$: $76.00$ vs.\ $76.00\dB$ at $N=1024$, and $74.35$ vs.\ $74.34\dB$ at $N=4096$.
+For $N\ge 256$, measured SNR matches Eq.~\eqref{eq:bfp} to within $0.01\dB$: $76.00$ vs.\ $76.00\dB$ at $N=1024$, and $74.35$ vs.\ $74.34\dB$ at $N=4096$.
 Compared with fixed scaling, BFP increases SNR by $16.8\dB$ ($2.8$ bits) at $N=1024$ and $21.2\dB$ ($3.5$ bits) at $N=4096$.
 The size slope drops from $-2.8\dB$ per doubling to $-0.8\dB$ per doubling.
 
@@ -319,12 +320,13 @@ Fixed scaling misses the weak wall below $B=12$ and has $4.1\,\mathrm{mm}$ RMS e
 BFP adds $9$ to $12\dB$ to beat-FFT SNR and detects the wall at $B=10$ to $11$.
 At $B=12$, BFP increases margin by $10.7\dB$ and lowers range error to $1.1\,\mathrm{mm}$.
 
-\section{Application III: 2-D Fixed-Point FFT and Motion Deblurring (Week 1 and HW8)}
-\fig{fft2_pair}{2-D fixed-point FFT scaling and motion deblurring. (a) $N\times N$ white-noise SNR at $B=16$ with Eq.~\eqref{eq:2dnoise} (lines): fixed scaling drops by $5.5\dB$ per doubling, while 2-D BFP saves $31.0\dB$ ($5.1$ bits) at $256\times 256$. (b) $128\times 128$ motion deblurring ($L=9$ box blur). Naive inversion ($\lambda=10^{-4}$) amplifies noise near $\mathrm{sinc}$ nulls unless Wiener filtering ($\lambda=0.01$) or 2-D BFP lowers it.}
+\section{Application III: 2-D Fixed-Point FFT and Motion Deblurring}
+\fig[0.96]{fft2_pair}{2-D fixed-point FFT scaling and motion deblurring. (a) $N\times N$ white-noise SNR at $B=16$ with Eq.~\eqref{eq:2dnoise} (lines): fixed scaling drops by $5.5\dB$ per doubling, while 2-D BFP saves $31.0\dB$ ($5.1$ bits) at $256\times 256$. (b) $128\times 128$ motion deblurring ($L=9$ box blur). Naive inversion ($\lambda=10^{-4}$) amplifies noise near $\mathrm{sinc}$ nulls unless Wiener filtering ($\lambda=0.01$) or 2-D BFP lowers it.}
 
 \paragraph{2-D quantization scaling.}
 Figure~\ref{fig:fft2_pair}a tests Eq.~\eqref{eq:2dnoise} from $16\times 16$ to $256\times 256$ at $B=16$.
-Measured SNR matches our 2-D model to within $0.04\dB$ at every size and rounding mode.
+At $B=16$, our 2-D model matches \texttt{round} and \texttt{truncate} to within $0.13\dB$ (and within $0.03\dB$ for $N\ge 64$).
+For \texttt{round\_even}, the residual reaches $0.51\dB$ at $16\times 16$ and drops to $0.15\dB$ at $256\times 256$.
 At $256\times 256$, fixed \texttt{round} measures $40.68\dB$ (model $40.68\dB$), fixed \texttt{truncate} measures $31.65\dB$ (model $31.65\dB$), and 2-D BFP \texttt{round} measures $71.64\dB$ (model $71.63\dB$).
 With fixed scaling, SNR falls by $5.5\dB$ per doubling of $N$, approaching one full bit per doubling.
 An 8-bit fixed-scaling $256\times 256$ FFT has negative SNR ($-7.3\dB$).
@@ -332,40 +334,40 @@ Global 2-D BFP needs only $9$ shifts instead of $16$ at $256\times 256$.
 It saves $31.0\dB$ ($5.1$ bits) with \texttt{round} and $32.0\dB$ ($5.3$ bits) with \texttt{round\_even}.
 
 \paragraph{Motion deblurring near $\mathrm{sinc}$ zeros.}
-We extend HW8 to fixed point with a $128\times 128$ zero-mean resolution target and an $L=9$-pixel horizontal box blur.
+\fig[0.95]{deblur_grid}{Visual $128\times 128$ motion deblurring ($L=9$ horizontal box blur) at $B=12$ bits. Fixed-scaling naive inversion fills the image with striped noise from the $\mathrm{sinc}$ nulls ($-3.1\dB$). Wiener regularization reduces the noise ($+7.1\dB$). Global 2-D BFP keeps naive inversion sharp at the same 12-bit word length ($+12.8\dB$).}
+HW8 uses 2-D FFT convolution for Gaussian blur.
+We extend that pipeline to fixed-point motion deblurring with a $128\times 128$ target and an $L=9$ horizontal box blur.
 The blur transfer function $H(u,v)$ has $\mathrm{sinc}$-like zeros near horizontal frequencies $k_x=mN/L$.
 We reconstruct the image in frequency with $G(u,v)=H^*(u,v)/(|H(u,v)|^2+\lambda)$ using our 2-D fixed-scaling and 2-D BFP pipelines.
 Figure~\ref{fig:fft2_pair}b and Fig.~\ref{fig:deblur_grid} show three clear effects:
-\begin{itemize}\setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+\begin{itemize}\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}\setlength{\topsep}{3pt}
 \item Near the $\mathrm{sinc}$ zeros, $|1/H|$ is very large and multiplies white FFT quantization noise into horizontal stripes. With light regularization (``naive,'' $\lambda=10^{-4}$, float ceiling $23.4\dB$), fixed scaling at $B=12$ fails at $-3.1\dB$ (Fig.~\ref{fig:deblur_grid}) and still sits $8.8\dB$ below float at $B=16$.
 \item Stronger Wiener regularization ($\lambda=0.01$) limits the inverse gain and beats naive inversion at $B\le 14$ with fixed scaling ($+7.1\dB$ vs.\ $-3.1\dB$ at $B=12$). This choice caps peak sharpness at $9.7\dB$.
 \item Global 2-D BFP lowers the internal quantization noise floor by about $22\dB$ ($3.7$ bits). Even with naive inversion, 2-D BFP jumps from $-3.1\dB$ to $+12.8\dB$ at $B=12$ (Fig.~\ref{fig:deblur_grid}) and reaches $23.2\dB$ at $B=16$ with zero overflows.
 \end{itemize}
 In fixed-point image deblurring, the FFT quantization noise floor $\sigma_q^2(B,N)$ directly sets the smallest safe Wiener parameter $\lambda^*$.
 
-\fig{deblur_grid}{Visual $128\times 128$ motion deblurring ($L=9$ horizontal box blur) at $B=12$ bits. Fixed-scaling naive inversion fills the image with striped noise from the $\mathrm{sinc}$ nulls ($-3.1\dB$). Wiener regularization reduces the noise ($+7.1\dB$). Global 2-D BFP keeps naive inversion sharp at the same 12-bit word length ($+12.8\dB$).}
-
 \clearpage
 \section{Design Rules: So How Many Bits?}
 \begin{table}[!htb]\centering\footnotesize\setlength{\tabcolsep}{4.5pt}\renewcommand{\arraystretch}{0.88}
 \begin{tabular}{lccccc}\toprule
 Application / Target & Size & Fixed & BFP & Saved & Main Limit \\\midrule
-1-D tone, $60\dB$ SNR & $N=1024$ & 16 & 14 & 2 & Per-stage scaling \\
-1-D tone, $96\dB$ (CD) & $N=1024$ & 22 & 20 & 2 & Per-stage scaling \\
+1-D off-bin tone, $60\dB$ SNR & $N=1024$ & 16 & 15 & 1 & Per-stage scaling \\
+1-D off-bin tone, $96\dB$ (CD) & $N=1024$ & 22 & 21 & 1 & Per-stage scaling \\
 1-D white noise, $60\dB$ SNR & $N=4096$ & 18 & 14 & 4 & $-10\log_{10}N$ vs.\ $\log_2 N$ \\
 $-60\dB$ weak tone (8-tone jammer) & $N=1024$ & 15 & 12 & 3 & Output-LSB floor \\
 Pulse altimeter ($<0.2\,\mathrm{mm}$ RMS) & $N=4096$ & 16 & 12 & 4 & Short burst / $1/N$ loss \\
 FMCW altimeter ($-46\dB$ wall, $<1.5\,\mathrm{mm}$) & $N=4096$ & 14 & 12 & 2 & Clutter dynamic range \\
-2-D FFT, $60\dB$ SNR (noise) & $256\times 256$ & 20 & 15 & 5 & $-20\log_{10}N$ (col.\ pass) \\
+2-D FFT, $60\dB$ SNR (noise) & $256\times 256$ & 20 & 16 & 4 & $-20\log_{10}N$ (col.\ pass) \\
 2-D deblurring ($>20\dB$, $\lambda=10^{-4}$) & $128\times 128$ & 18 & 14 & 4 & $\mathrm{sinc}$-null noise gain \\\bottomrule
 \end{tabular}
-\caption{Smallest word length $B$ (rounding) that meets each accuracy target across our 1-D, 2-D, radar, and imaging tests, for fixed per-stage scaling and Block Floating Point.}\label{tab:bits}
+\caption{Smallest tested word length $B$ (rounding, even $B$ in 2-D) that meets each target across our 1-D, 2-D, radar, and imaging tests, for fixed scaling and Block Floating Point.}\label{tab:bits}
 \end{table}
 \vspace{-4pt}
 Table~\ref{tab:bits} summarizes five practical design rules from our measurements:
 \begin{enumerate}\setlength{\itemsep}{0pt}\setlength{\parskip}{0pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
 \item \textbf{Account for dimension:} Fixed scaling costs $0.5$ bits per doubling of $N$ in 1-D and $1.0$ full bit per doubling in 2-D.
-\item \textbf{Use Block Floating Point:} One shared exponent saves $2$ to $5$ bits on broadband, bursty, and 2-D signals. It also raises weak signals above the output-LSB floor.
+\item \textbf{Use Block Floating Point:} One shared exponent saves $1$ to $4$ bits across Table~\ref{tab:bits} (and up to $5.1$ bits of SNR in 2-D). It also raises weak signals above the output-LSB floor.
 \item \textbf{Round instead of truncate:} Truncation bias costs about $1.5$ bits. Use convergent rounding (\texttt{round\_even}) to remove tie bias completely.
 \item \textbf{Narrow the twiddle ROM:} Setting $B_w=B-4$ costs less than $1\dB$ of SNR.
 \item \textbf{Match regularization to word length:} Near spectral zeros, quantization noise sets the minimum safe Wiener parameter $\lambda$.
@@ -392,7 +394,7 @@ Javed Chowdhury built the 1-D fixed-point FFT core, the fixed-scaling noise mode
 He also built the SystemVerilog RTL verification and Yosys synthesis appendix.
 Adam Alhousiki added convergent rounding, 1-D and 2-D Block Floating Point, and their exact noise models.
 He also built the fixed-point radar altimeter and 2-D motion deblurring studies, and he updated the figures and report.
-All 165 Python tests and 9 RTL tests pass.
+All 170 Python tests and 9 RTL tests pass.
 The scripts \texttt{experiments.sweep}, \texttt{experiments.audio}, \texttt{experiments.bfp}, \texttt{experiments.altimeter}, \texttt{experiments.image2d}, and \texttt{make\_figures.py} regenerate every table and figure.
 
 \begingroup
@@ -432,7 +434,6 @@ This happens because 22 butterflies use trivial twiddles ($1$ or $-j$), and Yosy
 Measured SNR grows linearly at $6.02\dB$ per bit, while gate count grows faster than linearly.
 Each decibel costs about 560 gates on average from $B=8$ to $16$ and about 860 gates from $B=16$ to $24$.
 Moving from $8$ to $24$ bits adds $96\dB$ of SNR and multiplies gate count by $5.9\times$.
-This superlinear cost shows why saving $3$ to $5$ bits with Block Floating Point saves a large amount of hardware area.
 \begin{figure}[!b]\centering\includegraphics[width=\linewidth]{hw_pair}
 \caption{(a) Generic gate count against word length $B$ for one general butterfly and the unrolled 16-point FFT (Yosys), with fitted power laws. (b) Measured SNR of the 16-point FFT (white noise, 400 trials) against its gate count.}\label{fig:hw_pair}\end{figure}
 \end{document}
