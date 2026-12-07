@@ -275,7 +275,9 @@ The 65536-point transform costs about $8$ bits more than 256-point overlap-add.
 We extend our noise model to filtering by weighting forward noise with $|H|^2$ and scaling by $N/L$.
 In the inverse FFT, we count only blocks whose inputs include at least one of the 162 non-zero mask bins.
 This extended model matches both audio filters to within $1.4$ to $1.8\dB$ for $B\ge 12$ (Fig.~\ref{fig:filter_pair}b).
-We also write listening WAV files (\texttt{results/audio}): $B=8$ has heavy static, while $B=16$ sounds clean.
+We also write listening WAV files (\texttt{results/audio}).
+At $B=8$, the F-major chord sounds staticky and eerie next to the crisp float version, and static makes the organ hard to hear.
+As $B$ rises through 10, 12, and 16, the static fades and both become clear.
 
 \section{Application II: Fixed-Point Radar and Acoustic Altimetry (Weeks 4, 8, 9)}
 Week~9 presents two radar altimeters: a pulse time-of-flight altimeter and a swept-frequency (FMCW) altimeter.
